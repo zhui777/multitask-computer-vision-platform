@@ -9,7 +9,7 @@ from torchvision.models import ResNet50_Weights, resnet50
 
 
 class SharedResNetMultiTask(nn.Module):
-    def __init__(self, num_classes: int = 10, pretrained: bool = True):
+    def __init__(self, num_classes: int = 10, pretrained: bool = True, det_stride: int = 8):
         super().__init__()
         weights = ResNet50_Weights.IMAGENET1K_V2 if pretrained else None
         net = resnet50(weights=weights)
@@ -21,11 +21,23 @@ class SharedResNetMultiTask(nn.Module):
         self.laterals = nn.ModuleList([nn.Conv2d(c, 128, 1) for c in channels])
         self.fuse = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1), nn.BatchNorm2d(128), nn.ReLU(inplace=True))
         self.classifier = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(128, num_classes))
-        self.detector = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(inplace=True), nn.Conv2d(128, num_classes + 4, 1))
+        if det_stride == 4:
+            # main 原来的结构：检测与共享特征同分辨率。
+            self.detector = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(inplace=True),
+                                          nn.Conv2d(128, num_classes + 4, 1))
+        elif det_stride == 8:
+            # 先下采样一次，检测在 1/8 分辨率上做：格子数少 4 倍，感受野更大。
+            self.detector = nn.Sequential(nn.Conv2d(128, 128, 3, stride=2, padding=1), nn.ReLU(inplace=True),
+                                          nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(inplace=True),
+                                          nn.Conv2d(128, num_classes + 4, 1))
+        else:
+            raise ValueError("det_stride must be 4 or 8")
         # Start dense detection scores low because most grid cells are background.
         nn.init.constant_(self.detector[-1].bias[:num_classes], -4.595)
-        self.segmenter = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(inplace=True), nn.Conv2d(128, num_classes + 1, 1))
+        self.segmenter = nn.Sequential(nn.Conv2d(128, 128, 3, padding=1), nn.ReLU(inplace=True),
+                                       nn.Conv2d(128, num_classes + 1, 1))
         self.num_classes = num_classes
+        self.det_stride = det_stride
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         size = x.shape[-2:]
